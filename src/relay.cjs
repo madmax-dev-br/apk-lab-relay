@@ -37,7 +37,7 @@ const { createWebViewRelay } = require('./webview.cjs');
 const { createAdbBridge, DEFAULT_NAME: DEFAULT_DEVICE_NAME } = require('./adb.cjs');
 const { readFileSync, statSync } = fs;
 
-const VERSION = '0.8.0';
+const VERSION = '0.8.1';
 const RECENT = 50;
 const DEFAULT_ORIGINS = ['https://madmax-dev-br.github.io', 'http://127.0.0.1:8765', 'http://localhost:8765'];
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'host', 'content-length', 'expect']);

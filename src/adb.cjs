@@ -101,8 +101,9 @@ function parseService(service) {
   if (service.startsWith('exec:')) return { kind: 'exec', command: service.slice(5) };
   return { kind: 'service', service };
 }
-/** A property value as the banner can carry it (no ; or =, one line). */
-const bannerValue = value => String(value ?? '').replace(/[;=\r\n\0]/g, ' ').trim().slice(0, 200);
+/** A property value as the banner can carry it (no ; = or :, one line): the adb server splits the banner at ':' (parse_banner), so a ':' in a value (ro.build.fingerprint) would hide
+ *  the rest of the banner, features=shell_v2 included, and adb would fall back to the shell without exit codes. */
+const bannerValue = value => String(value ?? '').replace(/[;=:\r\n\0]/g, ' ').trim().slice(0, 200);
 const propKey = key => /^[A-Za-z0-9_.\-]{1,96}$/.test(key);
 function bannerOf(name, props) {
   const fields = { 'ro.product.name': name, 'ro.product.model': name, 'ro.product.device': name };

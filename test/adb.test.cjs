@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
 const { createRelay } = require('../src/relay.cjs');
-const { adbPacket, adbDecoder, parseService } = require('../src/adb.cjs');
+const { adbPacket, adbDecoder, parseService, bannerOf } = require('../src/adb.cjs');
 
 const ORIGIN = 'http://127.0.0.1:8765';
 const A_CNXN = 0x4e584e43, A_OPEN = 0x4e45504f, A_OKAY = 0x59414b4f, A_CLSE = 0x45534c43, A_WRTE = 0x45545257;
@@ -89,6 +89,8 @@ test('services: shell (v1, v2, pty), exec, sync and the rest', () => {
   assert.deepEqual(parseService('exec:screencap -p'), { kind: 'exec', command: 'screencap -p' });
   assert.deepEqual(parseService('sync:'), { kind: 'sync' });
   assert.deepEqual(parseService('track-jdwp'), { kind: 'service', service: 'track-jdwp' });
+  const banner = bannerOf('APK-LAB', { 'ro.build.fingerprint': 'lab/sdk:13/TQ:user/release-keys', 'ro.build.version.sdk': '33' }).toString();
+  assert.equal(banner.split(':').length, 3, 'the adb server splits the banner at ":": a value never adds a piece'); assert.match(banner, /;features=shell_v2$/);
 });
 
 test('the device: listed while a lab page holds /adb, shell v2 with exit codes, v1 shell, refused services, the console, gone after the lab leaves', async () => {
