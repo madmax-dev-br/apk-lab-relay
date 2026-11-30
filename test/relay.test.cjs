@@ -91,13 +91,13 @@ test('the status page: only for this computer\'s own names, with the proxy addre
 });
 
 test('settings: the command line over the saved ones, a token of an older version dropped, the config folder of each system', () => {
-  assert.deepEqual(parseArguments([]), { port: null, origins: [], ca: [], ignored: [], open: true, configDir: null });
+  assert.deepEqual(parseArguments([]), { port: null, origins: [], ca: [], ignored: [], open: true, configDir: null, platform: null, adbPort: null, deviceName: null });
   assert.equal(parseArguments(['--config-dir', 'relay-settings']).configDir, path.resolve('relay-settings'), 'another settings folder (tests, a second relay)');
   const parsed = parseArguments(['--port', '9000', '--origin', 'http://localhost:5173/', '--allow-private', '--no-open', '-psn_0_123']);
   assert.deepEqual([parsed.port, parsed.origins, parsed.open, 'allowPrivate' in parsed], [9000, ['http://localhost:5173'], false, false], '--allow-private (from older versions) is accepted and does nothing');
   for (const bad of [['--port', '0'], ['--port'], ['--origin', 'http://x.example/path'], ['--token'], ['--ca', '/does/not/exist.pem'], ['--what']]) assert.throws(() => parseArguments(bad), undefined, bad.join(' '));
   assert.deepEqual(parseArguments(['--token', 'abc', '--new-token']).ignored, ['--token', '--new-token'], 'the options of the versions with a token still start the relay');
-  const first = resolveSettings({ token: 'saved-by-0.5.0' }, parseArguments([])); assert.deepEqual(first, { port: 8787, origins: DEFAULT_ORIGINS });
+  const first = resolveSettings({ token: 'saved-by-0.5.0' }, parseArguments([])); assert.deepEqual(first, { port: 8787, origins: DEFAULT_ORIGINS, platform: 'none' });
   assert.equal(resolveSettings({ port: 9001 }, parseArguments([])).port, 9001, 'the port is kept'); assert.equal(resolveSettings({ port: 0 }, parseArguments([])).port, 8787);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-test-'));
   try { assert.equal(saveSettings(dir, first), true); assert.deepEqual(loadSettings(dir), first); assert.deepEqual(loadSettings(path.join(dir, 'none')), {}); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -197,7 +197,7 @@ test('GET /hello says this is the APK Lab Relay, to an allowed page only: how th
   const { base } = await relay();
   const response = await fetch(`${base}/hello`, { headers: { origin: ORIGIN } }); assert.equal(response.status, 200);
   assert.deepEqual([response.headers.get('access-control-allow-origin'), response.headers.get('cache-control')], [ORIGIN, 'no-store']);
-  assert.deepEqual(await response.json(), { relay: 'apk-lab-relay', version: VERSION, features: ['client-identity', 'mux', 'webview', 'tcp'] });
+  assert.deepEqual(await response.json(), { relay: 'apk-lab-relay', version: VERSION, features: ['client-identity', 'mux', 'webview', 'tcp'], platforms: [] });
   assert.equal((await fetch(`${base}/hello`, { headers: { origin: 'https://evil.example' } })).status, 403); assert.equal((await fetch(`${base}/hello`)).status, 403, 'no page, no answer');
   const preflight = await fetch(`${base}/hello`, { method: 'OPTIONS', headers: { origin: ORIGIN, 'access-control-request-method': 'GET', 'access-control-request-private-network': 'true' } });
   assert.deepEqual([preflight.status, preflight.headers.get('access-control-allow-private-network')], [204, 'true']);

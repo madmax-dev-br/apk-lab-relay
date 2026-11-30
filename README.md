@@ -53,8 +53,13 @@ apk-lab-relay [options]
   --ca <file.pem>      also trust the certificates of this file (a server with an internal CA)
   --no-open            do not open the status page in the browser
   --config-dir <dir>   keep the settings in this folder (also APK_LAB_RELAY_CONFIG_DIR)
+  --platform <p>       android | ios | both | none (default none; saved): android makes the lab an adb device
+  --adb-port <n>       the device's adb port, odd, 5555 to 5585 (default 5555 or the next free one; saved)
+  --device-name <name> the device's name for adb and Android Studio (default APK-LAB; saved)
   --version, --help
 ```
+
+From a checkout, `make start` asks for the platform (Android, iOS, both or none) and the port, starts the relay and, with Android, says when the lab page has connected and shows `adb devices -l`. Without questions: `make start PLATFORM=android PORT=8787 OPEN_LAB=0`.
 
 By default the published lab (`https://madmax-dev-br.github.io`) and a local copy (`http://127.0.0.1:8765`, `http://localhost:8765`) may use the relay. To use it with the lab served from another address, pass `--origin http://localhost:5173`.
 
@@ -120,6 +125,21 @@ The channel is a WebSocket from the lab to `ws://127.0.0.1:<port>/webview` (same
 
 Security of this part: a slot address is a capability (80 random bits) of one lab page's channel and disappears with it; requests to a slot carry none of the browser's cookies and receive none; nothing is stored. Only the lab page that opened a document answers its requests, and the lab keeps each app's cookies separately.
 
+## adb device (since 0.8.0)
+
+With `--platform android` (or `both`), the lab page becomes an Android device for adb and Android Studio while it is connected to the relay: the relay listens on an emulator port (127.0.0.1:5555, or the next free odd port up to 5585) and speaks the ADB protocol there. The adb server finds it by itself (it scans those ports when it starts, and the relay tells a running server, as an emulator does), so there is nothing to connect:
+
+```
+$ adb devices -l
+emulator-5554          device product:APK-LAB model:APK_LAB device:APK-LAB transport_id:1
+```
+
+Every adb command goes to the lab page, which runs it on its virtual device: `adb shell` (with exit codes, the shell protocol v2), `exec-out`, `push`, `pull`, `install` (push + `pm install`), `logcat`, `emu` (the console port, adb port - 1). Android Studio lists it as APK-LAB. When the page closes, the device disappears after a few seconds (a reload keeps it); a second lab page takes the device over from the first. The relay does the ADB transport, the shell protocol and the file sync protocol itself; the lab gets JSON requests over a WebSocket at `ws://127.0.0.1:<port>/adb`, whose protocol (version 1) is described at the top of `src/adb.cjs`.
+
+Security: the adb and console ports listen on 127.0.0.1 only, and only while an allowed lab page holds the channel. As on an emulator, adb asks for no authorization on that port: a program on this computer can use the device. `ANDROID_ADB_SERVER_PORT` is honored for an adb server on another port.
+
+With `--platform ios` (or `both`), a local copy of iOS Browser Lab (`http://127.0.0.1:8771`, `http://localhost:8771`) may also use the relay; there is no Xcode device for it.
+
 ## Develop
 
 Needs Node.js 22 or newer.
@@ -130,6 +150,7 @@ npm test
 npm start          # runs the relay straight from the source
 npm run build      # builds this system's executable into release/ (official Node, with single executable support)
 npm run smoke      # tests the built executable
+make start         # asks for the platform and the port, then runs the relay from the source
 ```
 
 ## Publish a version

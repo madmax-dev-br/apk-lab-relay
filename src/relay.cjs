@@ -14,7 +14,8 @@
 //    `x-apkweb-relay-error`, which the lab turns into the exception an Android device would throw (UnknownHostException, ConnectException, SSLHandshakeException ...);
 //  - client certificates (mutual TLS, since 0.6.0; presented only to the request that names them since 0.7.0): the lab hands over the one an app chose for a destination; it is kept in memory only and presented to that destination alone;
 //  - the parallel channel (since 0.4.0; /mux, a WebSocket): many exchanges at once over one connection, with a credit window per exchange (protocol at muxChannel and in README.md);
-//  - WebView documents (since 0.5.0; src/webview.cjs): the lab's WebViews show web pages served here on http://<label>.localhost:<port>, every request decided by the lab.
+//  - WebView documents (since 0.5.0; src/webview.cjs): the lab's WebViews show web pages served here on http://<label>.localhost:<port>, every request decided by the lab;
+//  - the adb device (since 0.8.0; src/adb.cjs; --platform android): while a lab page holds /adb, the relay is an Android device named APK-LAB for adb and Android Studio.
 //
 // Safety: it listens on 127.0.0.1 only, and every request (WebSocket upgrades included) must come from one of the allowed page origins, so another site open in the same browser
 // cannot use it. There is no token: a program on this computer can use the relay as it could reach the network by itself. Destinations are not restricted. Nothing is stored but the
@@ -33,9 +34,10 @@ const { Readable } = require('node:stream');
 const { isIP } = net;
 const { spawn } = require('node:child_process');
 const { createWebViewRelay } = require('./webview.cjs');
+const { createAdbBridge, DEFAULT_NAME: DEFAULT_DEVICE_NAME } = require('./adb.cjs');
 const { readFileSync, statSync } = fs;
 
-const VERSION = '0.7.2';
+const VERSION = '0.8.0';
 const RECENT = 50;
 const DEFAULT_ORIGINS = ['https://madmax-dev-br.github.io', 'http://127.0.0.1:8765', 'http://localhost:8765'];
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'host', 'content-length', 'expect']);
@@ -44,7 +46,11 @@ const RESPONSE_DROP = new Set(['transfer-encoding', 'connection', 'keep-alive', 
 const MAX_BODY = 32 * 1024 * 1024;
 const NO_IDENTITY_CODE = 'APKWEB_RELAY_NO_CLIENT_IDENTITY', FEATURES = 'client-identity';
 const DEFAULT_PORT = 8787, RELAY_NAME = 'apk-lab-relay';
-const ENDPOINTS = new Set(['hello', 'mux', 'webview', 'tcp']), SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
+const PLATFORMS = ['android', 'ios', 'both', 'none'], DEFAULT_PLATFORM = 'none';
+const IOS_ORIGINS = ['http://127.0.0.1:8771', 'http://localhost:8771'];   // a local copy of iOS Browser Lab (its tools/serve.mjs port); the published one shares the Android lab's origin
+/** The platforms a --platform choice serves: 'both' -> ['android', 'ios'], 'none' -> []. */
+const platformsOf = choice => choice === 'both' ? ['android', 'ios'] : choice === 'android' || choice === 'ios' ? [choice] : [];
+const ENDPOINTS = new Set(['hello', 'mux', 'webview', 'tcp', 'adb']), SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
 /**
  * What a path asks for: 'request' (/ with ?url=...), 'hello', 'mux', 'webview', 'tcp', or null. An address from an older relay carried a token as its first segment
  * (/<token>/?url=, /<token>/mux ...): that segment is accepted and ignored, so a Proxy address saved before keeps working.
@@ -61,7 +67,8 @@ function relayRoute(pathname) {
  * The relay as an http.Server (not listening yet). `origins`: the page origins allowed to use it `port`: for the status page's texts. `server.recent` keeps the last requests (method, target, status, time) for the page. Upstream requests go through node:http(s), not fetch: fetch adds headers of its own (Sec-Fetch-Mode, Accept-Language ...) that the app
  * never sent; here the target sees exactly the app's request.
  */
-function createRelay({ origins = DEFAULT_ORIGINS, timeoutMs = 60000, ca: caOption = null, lookup = null, port = DEFAULT_PORT } = {}) {
+function createRelay({ origins = DEFAULT_ORIGINS, timeoutMs = 60000, ca: caOption = null, lookup = null, port = DEFAULT_PORT, platform = DEFAULT_PLATFORM, adb: adbOptions = {} } = {}) {
+  const platforms = platformsOf(platform);
   const ca = typeof caOption === 'function' ? caOption : () => caOption;   // a function is asked at every connection (caFromFiles: a changed --ca file takes effect without a restart)
   const allowed = new Set(origins.map(origin => origin.replace(/\/$/, '')));
   const identities = new Map();   // 'host:port' -> { key, cert } (PEM) and its id, the device's client identity for that destination, in memory only
@@ -81,9 +88,9 @@ function createRelay({ origins = DEFAULT_ORIGINS, timeoutMs = 60000, ca: caOptio
       if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]') return fail(res, 403, 'forbidden host');
       if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'method not allowed');
       res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Frame-Options', 'DENY'); res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'");
-      if (url.pathname === '/status.json') { res.setHeader('Content-Type', 'application/json'); return res.end(JSON.stringify({ version: VERSION, channels: sessions.size, recent })); }
+      if (url.pathname === '/status.json') { res.setHeader('Content-Type', 'application/json'); return res.end(JSON.stringify({ version: VERSION, platforms, channels: sessions.size, adb: adb ? adb.status() : null, recent })); }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      return res.end(statusPage({ port }));
+      return res.end(statusPage({ port, adb: !!adb }));
     }
     if (route !== 'request' && route !== 'hello') return fail(res, 404, 'unknown path');
     if (!allowed.has(origin)) return fail(res, 403, `origin not allowed: ${origin || '(none)'}; start the relay with --origin ${origin || '<origin>'}`);
@@ -93,7 +100,7 @@ function createRelay({ origins = DEFAULT_ORIGINS, timeoutMs = 60000, ca: caOptio
     }
     if (route === 'hello') {   // the lab's detection (src/relay-detect.js): this is the APK Lab Relay, and what it has
       cors(origin, res); res.statusCode = 200; res.setHeader('Content-Type', 'application/json; charset=utf-8'); res.setHeader('Cache-Control', 'no-store');
-      return res.end(JSON.stringify({ relay: RELAY_NAME, version: VERSION, features: ['client-identity', 'mux', 'webview', 'tcp'] }));
+      return res.end(JSON.stringify({ relay: RELAY_NAME, version: VERSION, features: ['client-identity', 'mux', 'webview', 'tcp', ...(adb ? ['adb'] : [])], platforms, ...(adb ? { adb: adb.status() } : {}) }));
     }
     const target = url.searchParams.get('url'), started = Date.now();
     let parsed; try { parsed = new URL(target ?? ''); } catch { cors(origin, res); return fail(res, 400, 'missing or invalid url parameter'); }
@@ -137,19 +144,23 @@ function createRelay({ origins = DEFAULT_ORIGINS, timeoutMs = 60000, ca: caOptio
   // WebView documents: one hop per request (the frame follows redirects itself, so the lab decides each one), with the relay's resolver, --ca roots and client identities
   const webview = createWebViewRelay({ allowed, timeoutMs, note, port: () => server.address()?.port ?? port,
     upstream: (target, method, headers, body, { signal, timeoutMs: ms }) => send(target, method, headers, body, ms ?? timeoutMs, 0, identities, ca, { ...transport, signal, manualRedirects: true }) });
+  // the adb device (src/adb.cjs): only with --platform android or both; without it /adb is refused, and the lab knows from /hello that this relay has no device to offer
+  const adb = platforms.includes('android') ? createAdbBridge({ allowed, note, ...adbOptions }) : null;
   server.on('upgrade', (req, socket) => {
     const route = relayRoute(new URL(req.url, 'http://relay.invalid').pathname);
     if (route === 'webview') return webview.channel(req, socket);
+    if (route === 'adb') { if (adb) return adb.channel(req, socket); return socket.end('HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nthe adb device is off: start the relay with --platform android'); }
     if (route === 'mux') return muxChannel({ req, socket, allowed, answer: exchange => relayAnswer({ ...exchange, identities, ca, timeoutMs, transport }), sessions,
       onExchange: (exchange, outcome) => { let shown = ''; try { const parsed = new URL(exchange.params.get('url') ?? ''); shown = `${parsed.protocol}//${parsed.host}${parsed.pathname}`; } catch { shown = '(invalid url)'; } note({ method: exchange.method, url: shown, status: exchange.status ?? 502, ...(outcome && outcome !== 'aborted' ? { error: outcome } : {}), ...(outcome === 'aborted' ? { error: 'aborted' } : {}), ms: Date.now() - exchange.started, via: 'channel' }); } });
     return tunnel({ req, socket, route, allowed, timeoutMs, identities, ca, note });
   });
   const close = server.close.bind(server);   // an upgraded socket keeps the server open, so close() ends the channels and the kept-alive upstream connections first
-  server.close = callback => { webview.close(); for (const socket of sessions) socket.destroy(); for (const agent of Object.values(agents)) agent.destroy(); return close(callback); };
+  server.close = callback => { webview.close(); adb?.close(); for (const socket of sessions) socket.destroy(); for (const agent of Object.values(agents)) agent.destroy(); return close(callback); };
   server.recent = recent;
   server.clientIdentityCount = () => identities.size;
   server.channelCount = () => sessions.size;
   server.webviewChannelCount = () => webview.channelCount();
+  server.adbStatus = () => adb ? adb.status() : null;
   server.closeChannels = () => { for (const socket of sessions) socket.destroy(); };   // drops every open channel at once (as a relay that stops does)
   return server;
 }
@@ -484,7 +495,7 @@ function send(url, method, headers, body, timeoutMs, hops = 0, identities = null
 const escapeHtml = text => String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 /** The address for the lab's Proxy field of a relay on `port`; on the default port the field stays empty (the lab finds the relay by itself). */
 const proxyAddress = port => `http://127.0.0.1:${port}/?url={url}`;
-function statusPage({ port }) {
+function statusPage({ port, adb = false }) {
   const automatic = port === DEFAULT_PORT;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>APK Lab Relay</title><link rel="icon" type="image/png" href="${STATUS_ICON}">
 <style>
@@ -503,6 +514,7 @@ td.url-cell{white-space:normal;word-break:break-all}.ok{color:var(--ok)}.bad{col
 <section><h2>${automatic ? 'Nothing to copy' : 'Address for the Proxy field'}</h2><p>${automatic ? 'The lab finds this relay by itself: leave Controls › Network › Proxy and relay empty. It is looked for when the page loads and before an app opens. The address below is for a page that embeds the lab.' : `The lab looks for a relay on port ${DEFAULT_PORT} only. On this port, paste the address below in Controls › Network › Proxy and relay.`}</p>
 <div class="url"><input id="proxy" readonly value="${escapeHtml(proxyAddress(port))}" aria-label="Proxy address"><button id="copy" type="button">Copy</button></div>
 <p style="margin:10px 0 0">The relay reaches any destination: the internet, this computer and the local network.</p></section>
+${adb ? '<section><h2>Android device (adb)</h2><p id="adb" style="margin:0">Waiting for the lab page: open the lab and the device APK-LAB appears in adb and Android Studio.</p></section>' : ''}
 <section><h2>Recent requests</h2><p id="channels" style="margin:0 0 10px">Parallel channel: none open (the lab's Network › Parallel relay channel switch opens one).</p><table><thead><tr><th>Time</th><th>Method</th><th>Status</th><th>ms</th><th>Via</th><th>Destination</th></tr></thead><tbody id="log"><tr><td colspan="6" class="empty">None yet.</td></tr></tbody></table></section>
 </main><script>
 document.getElementById('copy').addEventListener('click', async () => { const input = document.getElementById('proxy'); try { await navigator.clipboard.writeText(input.value); } catch { input.select(); document.execCommand('copy'); } document.getElementById('copy').textContent = 'Copied'; setTimeout(() => { document.getElementById('copy').textContent = 'Copy'; }, 1500); });
@@ -511,8 +523,10 @@ async function refresh() {
   try {
     const data = await (await fetch('/status.json', { cache: 'no-store' })).json(), body = document.getElementById('log');
     document.getElementById('channels').textContent = data.channels ? 'Parallel channel: ' + data.channels + ' open (one WebSocket per lab page carries all its requests at once).' : 'Parallel channel: none open (the lab\'s Network › Parallel relay channel switch opens one).';
+    const adb = document.getElementById('adb');
+    if (adb && data.adb) adb.textContent = data.adb.lab && data.adb.serial ? 'APK-LAB is connected: adb lists ' + data.adb.serial + ' (127.0.0.1:' + data.adb.adbPort + '), ' + data.adb.hosts + ' adb connection(s).' : data.adb.serial ? 'The lab page left; the device ' + data.adb.serial + ' goes away in a few seconds unless it comes back.' : 'Waiting for the lab page: open the lab and the device APK-LAB appears in adb and Android Studio.';
     if (!data.recent.length) return;
-    body.replaceChildren(...data.recent.slice().reverse().map(item => { const tr = document.createElement('tr'); tr.append(cell(new Date(item.at).toLocaleTimeString()), cell(item.method), cell(item.error || String(item.status), item.error || item.status >= 400 ? 'bad' : 'ok'), cell(String(item.ms)), cell(item.via === 'channel' ? 'channel' : item.method === 'TCP' ? 'tunnel' : 'request'), cell(item.url, 'url-cell')); return tr; }));
+    body.replaceChildren(...data.recent.slice().reverse().map(item => { const tr = document.createElement('tr'); tr.append(cell(new Date(item.at).toLocaleTimeString()), cell(item.method), cell(item.error || String(item.status), item.error || item.status >= 400 ? 'bad' : 'ok'), cell(String(item.ms)), cell(item.via === 'channel' ? 'channel' : item.method === 'TCP' ? 'tunnel' : item.method === 'ADB' ? 'adb' : 'request'), cell(item.url, 'url-cell')); return tr; }));
   } catch {}
 }
 refresh(); setInterval(refresh, 2000);
@@ -541,9 +555,13 @@ Usage: apk-lab-relay [options]
   --ca <file.pem>      also trust the certificates of this file (repeat for several; a server with an internal CA)
   --no-open            do not open the status page in the browser
   --config-dir <dir>   keep the settings in this folder instead of the system's (also APK_LAB_RELAY_CONFIG_DIR)
+  --platform <p>       android | ios | both | none (default ${DEFAULT_PLATFORM}; saved): android makes the lab page an adb device
+                       (APK-LAB, listed by adb and Android Studio); ios also lets a local iOS Browser Lab (port 8771) use the relay
+  --adb-port <n>       the device's adb port, odd, 5555 to 5585 (default 5555, or the next free one; saved)
+  --device-name <name> the device's name for adb and Android Studio (default ${DEFAULT_DEVICE_NAME}; saved)
   --version, --help`;
 function parseArguments(argv) {
-  const options = { port: null, origins: [], ca: [], ignored: [], open: true, configDir: null };
+  const options = { port: null, origins: [], ca: [], ignored: [], open: true, configDir: null, platform: null, adbPort: null, deviceName: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i], value = () => { if (i + 1 >= argv.length) throw new Error(`${arg} needs a value`); return argv[++i]; };
     if (arg === '--port') options.port = Number(value());
@@ -554,20 +572,37 @@ function parseArguments(argv) {
     else if (arg === '--allow-private' || arg === '--no-allow-private') continue;   // older versions blocked private destinations; every destination is reachable now, so the option does nothing
     else if (arg === '--no-open') options.open = false;
     else if (arg === '--config-dir') options.configDir = path.resolve(value());
+    else if (arg === '--platform') options.platform = value().toLowerCase();
+    else if (arg === '--android') options.platform = 'android';
+    else if (arg === '--adb-port') options.adbPort = Number(value());
+    else if (arg === '--device-name') options.deviceName = value().trim();
     else if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg === '--version' || arg === '-v') options.version = true;
     else if (arg.startsWith('-psn_')) continue;   // macOS adds a process serial number when the app is opened from Finder
     else throw new Error(`unknown option: ${arg}`);
   }
   if (options.port !== null && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535)) throw new Error('--port must be 1 to 65535');
+  if (options.platform !== null && !PLATFORMS.includes(options.platform)) throw new Error(`--platform must be one of ${PLATFORMS.join(', ')}`);
+  if (options.adbPort !== null && (!Number.isInteger(options.adbPort) || options.adbPort < 5555 || options.adbPort > 5585 || options.adbPort % 2 === 0)) throw new Error('--adb-port must be an odd number from 5555 to 5585 (the ports adb looks for emulators on)');
+  if (options.deviceName !== null && !/^[A-Za-z0-9 ._-]{1,40}$/.test(options.deviceName)) throw new Error('--device-name: 1 to 40 letters, digits, spaces, dots, dashes or underscores');
   for (const file of options.ca) { try { readFileSync(file); } catch (error) { throw new Error(`--ca ${file}: ${error.message}`); } }
   for (const origin of options.origins) { let parsed; try { parsed = new URL(origin); } catch { throw new Error(`invalid --origin: ${origin}`); } if (parsed.origin !== origin) throw new Error(`--origin must be only scheme, host and port (e.g. ${parsed.origin})`); }
   return options;
 }
 /** The settings of this run: saved ones, overridden by the command line (which is saved for the next runs). A token saved by an older version is not read and not kept. */
 function resolveSettings(saved, options) {
-  return { port: options.port ?? (Number.isInteger(saved.port) && saved.port >= 1 && saved.port <= 65535 ? saved.port : DEFAULT_PORT), origins: options.origins.length ? options.origins : Array.isArray(saved.origins) && saved.origins.length ? saved.origins.map(String) : DEFAULT_ORIGINS };
+  const settings = { port: options.port ?? (Number.isInteger(saved.port) && saved.port >= 1 && saved.port <= 65535 ? saved.port : DEFAULT_PORT), origins: options.origins.length ? options.origins : Array.isArray(saved.origins) && saved.origins.length ? saved.origins.map(String) : DEFAULT_ORIGINS,
+    platform: options.platform ?? (PLATFORMS.includes(saved.platform) ? saved.platform : DEFAULT_PLATFORM) };
+  const adbPort = options.adbPort ?? (Number.isInteger(saved.adbPort) && saved.adbPort >= 5555 && saved.adbPort <= 5585 && saved.adbPort % 2 ? saved.adbPort : null);
+  const deviceName = options.deviceName ?? (typeof saved.deviceName === 'string' && /^[A-Za-z0-9 ._-]{1,40}$/.test(saved.deviceName) ? saved.deviceName : null);
+  if (adbPort !== null) settings.adbPort = adbPort;
+  if (deviceName !== null) settings.deviceName = deviceName;
+  return settings;
 }
+/** The adb server's port when it is not 5037 (ANDROID_ADB_SERVER_PORT, as adb itself reads it), or null. */
+const adbServerPort = (env = process.env) => { const port = Number(env.ANDROID_ADB_SERVER_PORT); return Number.isInteger(port) && port > 0 && port < 65536 ? port : null; };
+/** The origins this run allows: the settings' list, plus a local iOS Browser Lab's when the platform includes iOS. */
+const originsFor = settings => platformsOf(settings.platform).includes('ios') ? [...new Set([...settings.origins, ...IOS_ORIGINS])] : settings.origins;
 function openBrowser(url) {
   const [command, args] = process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '""', url]] : ['xdg-open', [url]];
   try { const child = spawn(command, args, { stdio: 'ignore', detached: true, windowsHide: true }); child.on('error', () => {}); child.unref(); } catch { /* no browser to open: the address is printed */ }
@@ -581,7 +616,9 @@ async function main(argv = process.argv.slice(2)) {
   if (options.version) { console.log(VERSION); return; }
   const dir = options.configDir ?? configDir(), settings = resolveSettings(loadSettings(dir), options);
   const saved = saveSettings(dir, settings);
-  const server = createRelay({ origins: settings.origins, port: settings.port, ca: options.ca.length ? caFromFiles(options.ca) : null });
+  const origins = originsFor(settings), platforms = platformsOf(settings.platform);
+  const server = createRelay({ origins, port: settings.port, ca: options.ca.length ? caFromFiles(options.ca) : null, platform: settings.platform,
+    adb: { ...(settings.adbPort ? { port: settings.adbPort } : {}), ...(settings.deviceName ? { name: settings.deviceName } : {}), ...(adbServerPort() ? { adbServerPort: adbServerPort() } : {}) } });
   const page = `http://127.0.0.1:${settings.port}/`;
   server.on('error', async error => {
     if (error.code === 'EADDRINUSE') {
@@ -592,7 +629,9 @@ async function main(argv = process.argv.slice(2)) {
   });
   server.listen(settings.port, '127.0.0.1', () => {
     console.log(`APK Lab Relay ${VERSION} on http://127.0.0.1:${settings.port} (only this computer can reach it)`);
-    console.log(`Allowed pages: ${settings.origins.join(', ')}`);
+    console.log(`Allowed pages: ${origins.join(', ')}`);
+    console.log(`Platform: ${platforms.length ? platforms.join(' + ') : 'none (requests only)'}`);
+    if (platforms.includes('android')) console.log(`adb device: ${settings.deviceName ?? DEFAULT_DEVICE_NAME}, on 127.0.0.1:${settings.adbPort ?? 5555} (or the next free emulator port) as soon as the lab page connects`);
     console.log('Destinations: any (the internet, this computer and the local network)');
     if (settings.port === DEFAULT_PORT) console.log('\nNothing to copy: the lab finds this relay by itself (leave Controls > Network > Proxy and relay empty).\n');
     else console.log(`\nThe lab looks for a relay on port ${DEFAULT_PORT} only. On this port, paste into Controls > Network > Proxy and relay:\n  ${proxyAddress(settings.port)}\n`);
@@ -605,6 +644,6 @@ async function main(argv = process.argv.slice(2)) {
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
 }
 
-module.exports = { VERSION, MUX_VERSION, RELAY_NAME, DEFAULT_PORT, DEFAULT_ORIGINS, NO_IDENTITY_CODE, FEATURES, createRelay, relayRoute, proxyAddress, caFromFiles, identityId, configDir, loadSettings, saveSettings, parseArguments, resolveSettings, main };
+module.exports = { VERSION, MUX_VERSION, RELAY_NAME, DEFAULT_PORT, DEFAULT_ORIGINS, PLATFORMS, IOS_ORIGINS, platformsOf, originsFor, NO_IDENTITY_CODE, FEATURES, createRelay, relayRoute, proxyAddress, caFromFiles, identityId, configDir, loadSettings, saveSettings, parseArguments, resolveSettings, main };
 const isSea = (() => { try { return require('node:sea').isSea(); } catch { return false; } })();   // the single executable built by scripts/build-sea.mjs
 if (isSea || require.main === module) main();
